@@ -8,7 +8,6 @@ use std::{
 };
 
 use http::{Request, Response};
-use time::OffsetDateTime;
 #[cfg(any(feature = "signed", feature = "private"))]
 use tower_cookies::Key;
 use tower_cookies::{cookie::SameSite, Cookie, CookieManager, Cookies};
@@ -100,6 +99,8 @@ struct SessionConfig<'a> {
     path: Cow<'a, str>,
     domain: Option<Cow<'a, str>>,
     always_save: bool,
+    refresh: bool,
+    clear_site_data: bool,
 }
 
 impl<'a> SessionConfig<'a> {
@@ -110,12 +111,9 @@ impl<'a> SessionConfig<'a> {
             .secure(self.secure)
             .path(self.path);
 
-        cookie_builder = match expiry {
-            Some(Expiry::OnInactivity(duration)) => cookie_builder.max_age(duration),
-            Some(Expiry::AtDateTime(datetime)) => {
-                cookie_builder.max_age(datetime - OffsetDateTime::now_utc())
-            }
-            Some(Expiry::OnSessionEnd) | None => cookie_builder,
+        cookie_builder = match Expiry::get_current_duration(expiry) {
+            Some(duration) => cookie_builder.max_age(duration),
+            None => cookie_builder,
         };
 
         if let Some(domain) = self.domain {
@@ -137,6 +135,8 @@ impl Default for SessionConfig<'_> {
             path: "/".into(),
             domain: None,
             always_save: false,
+            refresh: false,
+            clear_site_data: false,
         }
     }
 }
@@ -220,7 +220,7 @@ where
 
                 req.extensions_mut().insert(session.clone());
 
-                let res = inner.call(req).await?;
+                let mut res = inner.call(req).await?;
 
                 let modified = session.is_modified();
                 let empty = session.is_empty().await;
@@ -246,6 +246,11 @@ where
                         }
 
                         cookie_controller.remove(&cookies, cookie);
+
+                        if session_config.clear_site_data {
+                            res.headers_mut()
+                                .insert("Clear-Site-Data", http::HeaderValue::from_static("\"*\""));
+                        }
                     }
 
                     _ if (modified || session_config.always_save)
@@ -270,6 +275,12 @@ where
                         };
 
                         let expiry = session.expiry();
+                        if session_config.refresh {
+                            if let Some(duration) = Expiry::get_current_duration(expiry) {
+                                res.headers_mut()
+                                    .insert(http::header::REFRESH, duration.whole_seconds().into());
+                            }
+                        }
                         let session_cookie = session_config.build_cookie(session_id, expiry);
 
                         tracing::debug!("adding session cookie");
@@ -444,6 +455,50 @@ impl<Store: SessionStore, C: CookieController> SessionManagerLayer<Store, C> {
     /// ```
     pub fn with_always_save(mut self, always_save: bool) -> Self {
         self.session_config.always_save = always_save;
+        self
+    }
+
+    /// Configures whether the `Refresh` header is set to the configured expiry
+    ///
+    /// This is useful to automatically refresh the page once the session expires
+    ///
+    /// The default value is `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use time::Duration;
+    /// use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
+    ///
+    /// let session_store = MemoryStore::default();
+    /// let session_expiry = Expiry::OnInactivity(Duration::hours(1));
+    /// let session_service = SessionManagerLayer::new(session_store)
+    ///     .with_expiry(session_expiry)
+    ///     .with_refresh(true);
+    /// ```
+    pub fn with_refresh(mut self, refresh: bool) -> Self {
+        self.session_config.refresh = refresh;
+        self
+    }
+
+    /// Configures whether the `Clear-Site-Data` header is set on Session delete
+    ///
+    /// This can be a good security feature
+    ///
+    /// The default value is `false`.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use time::Duration;
+    /// use tower_sessions::{MemoryStore, SessionManagerLayer};
+    ///
+    /// let session_store = MemoryStore::default();
+    /// let session_service = SessionManagerLayer::new(session_store)
+    ///     .with_clear_site_data(true);
+    /// ```
+    pub fn with_clear_site_data(mut self, clear_site_data: bool) -> Self {
+        self.session_config.clear_site_data = clear_site_data;
         self
     }
 

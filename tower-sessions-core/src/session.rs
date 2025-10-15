@@ -970,6 +970,16 @@ pub enum Expiry {
     AtDateTime(OffsetDateTime),
 }
 
+impl Expiry {
+    pub fn get_current_duration(this: Option<Self>) -> Option<time::Duration> {
+        match this {
+            Some(Expiry::OnInactivity(duration)) => Some(duration),
+            Some(Expiry::AtDateTime(datetime)) => Some(datetime - OffsetDateTime::now_utc()),
+            Some(Expiry::OnSessionEnd) | None => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
